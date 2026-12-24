@@ -173,7 +173,7 @@ def read_input(lines, file):
 
 
 def norm_expected(v):
-    s = str(v).strip().upper()
+    s = str(v).strip().upper().removesuffix(".0")     # cột nhãn 1/0 có ô trống bị pandas đổi thành 1.0/0.0
     return 1 if s in POS_SET else 0 if s in NEG_SET else None
 
 

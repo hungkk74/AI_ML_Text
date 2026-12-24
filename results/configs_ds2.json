@@ -1,23 +1,23 @@
 {
- "signature": "31a976986989f8d111c33cf623807568",
+ "signature": "3ea027162d7ca39d51d16be915321396",
  "configs": {
   "MultinomialNB": {
    "Base": {},
    "Tune 1": {
-    "alpha": 1.0
+    "alpha": 0.1
    },
    "Tune 2": {
-    "alpha": 0.5
+    "alpha": 0.05
    },
    "how2": "alpha tốt thứ 2"
   },
   "ComplementNB": {
    "Base": {},
    "Tune 1": {
-    "alpha": 0.5
+    "alpha": 0.1
    },
    "Tune 2": {
-    "alpha": 1.0
+    "alpha": 0.05
    },
    "how2": "alpha tốt thứ 2"
   },
@@ -37,11 +37,11 @@
    "Base": {},
    "Tune 1": {
     "C": 0.3,
-    "class_weight": null
+    "class_weight": "balanced"
    },
    "Tune 2": {
     "C": 0.3,
-    "class_weight": "balanced"
+    "class_weight": null
    },
    "how2": "đổi class_weight"
   },

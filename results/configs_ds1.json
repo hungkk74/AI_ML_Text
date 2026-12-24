@@ -1,5 +1,5 @@
 {
- "signature": "26af4eab1328f0b03fb1d4e9d838aeec",
+ "signature": "2113e199b2c80d00d903d1ac07b5a9cb",
  "configs": {
   "MultinomialNB": {
    "Base": {},
@@ -7,7 +7,7 @@
     "alpha": 0.05
    },
    "Tune 2": {
-    "alpha": 0.1
+    "alpha": 0.5
    },
    "how2": "alpha tốt thứ 2"
   },
