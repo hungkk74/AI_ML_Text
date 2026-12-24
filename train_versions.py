@@ -25,10 +25,9 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 from sklearn.base import clone
-from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score,
                              precision_score, recall_score)
-from sklearn.model_selection import GridSearchCV, ParameterGrid, cross_val_score
+from sklearn.model_selection import ParameterGrid, cross_val_score
 
 import train_compare as tc            # load_ds1, load_ds2, clean_cached, model_specs, timed_fit, ...
 
@@ -58,11 +57,10 @@ def make_estimator(name, params):
     return clone(tc.model_specs()[name][0]).set_params(**params)
 
 
-def _signature(Xtr, ytr):
-    h = hashlib.md5()
-    h.update(str(Xtr.shape).encode())
+def _signature(Xtr_txt, ytr):
+    h = hashlib.md5(b"tfidf-in-fold")           # đổi cách CV thì đổi chuỗi này để chọn lại cấu hình
+    h.update("\n".join(Xtr_txt).encode())
     h.update(np.asarray(ytr).tobytes())
-    h.update(str(Xtr.nnz).encode() + str(round(float(Xtr.sum()), 6)).encode())
     h.update(json.dumps({k: v[1] for k, v in tc.model_specs().items()}, sort_keys=True,
                         default=str).encode())
     return h.hexdigest()
@@ -72,9 +70,9 @@ def _flip(cw):
     return "balanced" if cw is None else None
 
 
-def select_configs(key, Xtr, ytr):
+def select_configs(key, Xtr_txt, ytr):
     """Trả {model: {"Base": {}, "Tune 1": {...}, "Tune 2": {...}}}; chọn bằng CV trên train."""
-    sig = _signature(Xtr, ytr)
+    sig = _signature(Xtr_txt, ytr)
     path = f"{OUT}/configs_{key}.json"
     if os.path.exists(path):
         saved = json.load(open(path, encoding="utf-8"))
@@ -84,9 +82,8 @@ def select_configs(key, Xtr, ytr):
     print(f"[{key}] chọn Tune 1 / Tune 2 bằng GridSearchCV trên tập train ...")
     configs, ranks = {}, []
     for name, (est, grid) in tc.model_specs().items():
-        gs = GridSearchCV(est, grid, scoring="f1_macro", cv=tc.CV, n_jobs=-1, refit=False)
-        gs.fit(Xtr, ytr)
-        r = pd.DataFrame(gs.cv_results_["params"])
+        gs, params = tc.grid_search(est, grid, Xtr_txt, ytr)
+        r = pd.DataFrame(params)
         r["mean"] = gs.cv_results_["mean_test_score"]
         r["std"] = gs.cv_results_["std_test_score"]
         r = r.sort_values("mean", ascending=False, kind="stable").reset_index(drop=True)
@@ -122,24 +119,25 @@ def prepare(loader, key):
     Xtr_raw, Xte_raw, ytr, yte = loader()
     Xtr_txt = tc.clean_cached(Xtr_raw, f"{key}_train")
     Xte_txt = tc.clean_cached(Xte_raw, f"{key}_test")
-    tfidf = TfidfVectorizer(max_features=5000, ngram_range=(1, 2), sublinear_tf=True)
+    tfidf = tc.make_tfidf()
     Xtr = tfidf.fit_transform(Xtr_txt)          # chỉ fit trên train
-    return Xtr, tfidf.transform(Xte_txt), ytr, yte
+    return Xtr_txt, Xtr, tfidf.transform(Xte_txt), ytr, yte
 
 
 # ---------------------------------------------------------------------------
 def run_dataset(ds_name, loader, key):
     print(f"\n{'=' * 78}\n{ds_name}\n{'=' * 78}")
-    Xtr, Xte, ytr, yte = prepare(loader, key)
+    Xtr_txt, Xtr, Xte, ytr, yte = prepare(loader, key)
     print(f"Train={len(ytr)}  Test={len(yte)}  %Tích cực(train)={ytr.mean():.2%}")
-    cfgs = select_configs(key, Xtr, ytr)
+    cfgs = select_configs(key, Xtr_txt, ytr)
 
     rows, preds = [], {}
     for name in tc.model_specs():
         for ver in VERS:
             params = cfgs[name][ver]
             est = make_estimator(name, params)
-            cv = cross_val_score(est, Xtr, ytr, scoring="f1_macro", cv=tc.CV, n_jobs=-1).mean()
+            cv = cross_val_score(tc.with_tfidf(est), Xtr_txt, ytr, scoring="f1_macro", cv=tc.CV,
+                                 n_jobs=-1).mean()
             model, t_train = tc.timed_fit(est, Xtr, ytr)
             pred, t_infer = tc.timed_predict(model, Xte)
             preds[(name, ver)] = pred
@@ -159,7 +157,7 @@ def run_dataset(ds_name, loader, key):
                   f"train={t_train:.3f}s  | {show_params(params)}")
     df = pd.DataFrame(rows)
     plot_confusions(df, preds, yte, key, ds_name)
-    grid_report(key, ds_name, Xtr, ytr, Xte, yte, cfgs)
+    grid_report(key, ds_name, Xtr_txt, Xtr, ytr, Xte, yte, cfgs)
     return df
 
 
@@ -167,14 +165,14 @@ def run_dataset(ds_name, loader, key):
 # ---------------------------------------------------------------------------
 # KẾT QUẢ TỪNG THAM SỐ TRONG LƯỚI
 # ---------------------------------------------------------------------------
-def grid_report(key, ds_name, Xtr, ytr, Xte, yte, cfgs):
+def grid_report(key, ds_name, Xtr_txt, Xtr, ytr, Xte, yte, cfgs):
     """Chạy MỌI cấu hình trong lưới: CV (trên train) + kết quả test để minh hoạ.
     Chỉ CV được dùng để chọn Tune 1/2; cột test chỉ để quan sát, không dùng chọn tham số."""
     rows = []
     for name, (est, grid) in tc.model_specs().items():
         for params in ParameterGrid(grid):
             e = clone(est).set_params(**params)
-            sc = cross_val_score(e, Xtr, ytr, scoring="f1_macro", cv=tc.CV, n_jobs=-1)
+            sc = cross_val_score(tc.with_tfidf(e), Xtr_txt, ytr, scoring="f1_macro", cv=tc.CV, n_jobs=-1)
             m, t_train = tc.timed_fit(e, Xtr, ytr)
             pred, _ = tc.timed_predict(m, Xte)
             tags = [v for v in ("Tune 1", "Tune 2") if cfgs[name][v] == params]

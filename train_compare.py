@@ -10,6 +10,7 @@ import glob
 import os
 import re
 import time
+import unicodedata
 import warnings
 
 import matplotlib.pyplot as plt
@@ -23,6 +24,7 @@ from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score,
                              precision_score, recall_score)
 from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split
 from sklearn.naive_bayes import ComplementNB, MultinomialNB
+from sklearn.pipeline import Pipeline
 from sklearn.svm import LinearSVC
 
 warnings.filterwarnings("ignore")
@@ -56,10 +58,7 @@ TOKENIZER_TAG = "uts" if word_tokenize else "space"   # tách cache theo kiểu 
 
 # ============================ 1. DỮ LIỆU & TIỀN XỬ LÝ ============================
 def clean_text(t):
-    t = str(t).lower()
-    t = re.sub(r"http\S+|www\.\S+", " ", t)
-    t = re.sub(r"[^\w\s]|\d|_", " ", t)
-    t = re.sub(r"\s+", " ", t).strip()
+    t = _key(t)
     return word_tokenize(t, format="text") if word_tokenize else t
 
 
@@ -68,7 +67,7 @@ def clean_cached(series, key):
     Tên cache có mã băm nội dung -> dữ liệu đổi (vd. sau khi loại trùng) thì tự tạo cache mới,
     không bao giờ dùng nhầm cache cũ."""
     import hashlib
-    h = hashlib.md5("\n".join(map(str, series)).encode("utf-8")).hexdigest()[:10]
+    h = hashlib.md5("\n".join(map(_key, series)).encode("utf-8")).hexdigest()[:10]
     path = f"{CACHE_DIR}/{key}_{TOKENIZER_TAG}_{h}.pkl"
     if os.path.exists(path):
         return pd.read_pickle(path)
@@ -96,7 +95,7 @@ def save_audit():
 
 def _key(t):
     """Khóa chuẩn hóa nhẹ (không tách từ) để phát hiện câu rỗng/trùng."""
-    s = str(t).lower()
+    s = unicodedata.normalize("NFC", str(t)).lower()   # dấu tổ hợp (NFD) không khớp \w -> từ bị cắt vụn
     s = re.sub(r"http\S+|www\.\S+", " ", s)
     s = re.sub(r"[^\w\s]|\d|_", " ", s)
     return re.sub(r"\s+", " ", s).strip()
@@ -194,7 +193,7 @@ def model_specs():
     return {
         "MultinomialNB": (MultinomialNB(),
                           {"alpha": [0.01, 0.05, 0.1, 0.5, 1.0]}),
-        "ComplementNB": (ComplementNB(),git
+        "ComplementNB": (ComplementNB(),
                          {"alpha": [0.01, 0.05, 0.1, 0.5, 1.0]}),
         "LogisticRegression": (LogisticRegression(max_iter=1000, random_state=SEED),
                                {"C": [0.1, 1, 3, 10, 30],
@@ -206,6 +205,24 @@ def model_specs():
                          {"n_estimators": [100, 200],
                           "class_weight": [None, "balanced"]}),
     }
+
+
+def make_tfidf():
+    # sublinear_tf giảm ảnh hưởng của từ lặp nhiều lần
+    return TfidfVectorizer(max_features=5000, ngram_range=(1, 2), sublinear_tf=True)
+
+
+def with_tfidf(est):
+    """TF-IDF + mô hình: khi CV, TF-IDF chỉ fit trên phần train của từng fold (không rò rỉ fold kiểm định)."""
+    return Pipeline([("tfidf", make_tfidf()), ("clf", est)])
+
+
+def grid_search(est, grid, X_txt, y):
+    """GridSearchCV theo Macro-F1 trên văn bản đã làm sạch. Trả về (gs, danh sách tham số theo cv_results_)."""
+    gs = GridSearchCV(with_tfidf(est), {f"clf__{k}": v for k, v in grid.items()},
+                      scoring="f1_macro", cv=CV, n_jobs=-1)
+    gs.fit(X_txt, y)
+    return gs, [{k.removeprefix("clf__"): v for k, v in p.items()} for p in gs.cv_results_["params"]]
 
 
 # ============================ 3. ĐÁNH GIÁ ============================
@@ -250,8 +267,7 @@ def run_dataset(ds_name, loader, key):
     Xte_txt = clean_cached(Xte_raw, f"{key}_test")
     print(f"Train={len(ytr)}  Test={len(yte)}  %Tích cực(train)={ytr.mean():.2%}")
 
-    # TF-IDF: chỉ fit trên train. sublinear_tf giảm ảnh hưởng của từ lặp nhiều lần.
-    tfidf = TfidfVectorizer(max_features=5000, ngram_range=(1, 2), sublinear_tf=True)
+    tfidf = make_tfidf()                        # chỉ fit trên train
     Xtr = tfidf.fit_transform(Xtr_txt)
     Xte = tfidf.transform(Xte_txt)
 
@@ -263,18 +279,17 @@ def run_dataset(ds_name, loader, key):
 
         # --- Tuned: GridSearchCV theo Macro-F1, chỉ dùng tập train
         t0 = time.perf_counter()
-        gs = GridSearchCV(base_est, grid, scoring="f1_macro", cv=CV, n_jobs=-1)
-        gs.fit(Xtr, ytr)
+        gs, params = grid_search(base_est, grid, Xtr_txt, ytr)
         t_search = time.perf_counter() - t0
-        r, p = evaluate(ds_name, name, "Tuned", gs.best_estimator_, Xtr, ytr, Xte, yte,
-                        params=gs.best_params_)
+        best, best_params = gs.best_estimator_["clf"], params[gs.best_index_]
+        r, p = evaluate(ds_name, name, "Tuned", best, Xtr, ytr, Xte, yte, params=best_params)
         r["T_search (s)"] = t_search
         r["CV Macro-F1"] = gs.best_score_
         rows.append(r)
         preds[name] = p
-        saved[name] = gs.best_estimator_      # đã refit trên toàn bộ tập train
+        saved[name] = best                    # đã refit trên toàn bộ tập train
         print(f"{name:<20} base F1={rows[-2]['Macro-F1']:.4f} -> tuned F1={r['Macro-F1']:.4f} "
-              f"| {gs.best_params_} | search {t_search:.0f}s")
+              f"| {best_params} | search {t_search:.0f}s")
 
     # lưu vectorizer + 5 mô hình Tuned để demo.py dùng lại, không cần huấn luyện lại
     import joblib
